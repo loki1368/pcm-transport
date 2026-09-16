@@ -3718,7 +3718,9 @@ void GtkPlayerWindow::handle_stream_playback_error(bool is_stream,
 void GtkPlayerWindow::apply_stream_mpris_action_wrappers(MprisService::Actions& actions) {
     auto wrap_selection = [this](std::function<void()> action) {
         return [this, action = std::move(action)]() {
-            update_playlist_selection_from_ui();
+            if (!engine_.transport_snapshot().playing) {
+                update_playlist_selection_from_ui();
+            }
             action();
         };
     };
