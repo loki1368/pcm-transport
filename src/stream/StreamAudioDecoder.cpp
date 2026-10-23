@@ -60,8 +60,9 @@ bool StreamAudioDecoder::verify_stream_playback(const std::string& path,
         known.live_format_probed = true;
         decoder->set_known_info(known);
         decoder->open(path);
-        PcmSample buffer[2048];
-        const std::size_t got = decoder->read_samples(buffer, 2048);
+        PcmBlock block;
+        block.reserve(2048);
+        const std::size_t got = decoder->read_samples(block, 2048);
         decoder->request_abort();
         return got > 0;
     } catch (const std::exception& ex) {
