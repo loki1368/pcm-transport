@@ -556,6 +556,11 @@ private:
     void restore_playlist_filter_view_state(const PlaylistViewportAnchor& anchor);
     bool ensure_playlist_row_visible(std::size_t index);
     void select_first_filter_candidate(PlaylistScrollPolicy scroll_policy = PlaylistScrollPolicy::PreserveViewport);
+    void attach_playlist_transport();
+    void detach_playlist_transport(bool preserve_running_entry);
+    void clear_detached_transport();
+    bool detached_gapless_chain_active() const;
+    const PlaylistEntry* transport_playlist_entry() const;
     void update_playlist_selection_from_ui();
     void update_selected_playlist_index_from_ui();
     void sync_playlist_cursor_to_selection();
@@ -784,6 +789,9 @@ private:
     PlaylistSortKey playlist_sort_key_ = PlaylistSortKey::None;
     PlaylistSortDirection playlist_sort_direction_ = PlaylistSortDirection::Original;
     std::size_t current_track_index_ = 0;
+    bool playlist_transport_attached_ = false;
+    std::optional<PlaylistEntry> detached_transport_entry_;
+    std::vector<PlaylistEntry> detached_transport_chain_;
     std::size_t selected_playlist_index_ = 0;
     PlaylistSelectionMode playlist_selection_mode_ = PlaylistSelectionMode::FollowTransport;
     PlaylistSelectionMode playlist_selection_mode_before_filter_candidate_ =

@@ -703,6 +703,59 @@ bool is_supported_media_path(const std::string& path) {
     return SourceScanner::is_supported_media_path(path);
 }
 
+gboolean open_dialog_file_filter(const GtkFileFilterInfo* filter_info, gpointer) {
+    if (filter_info == nullptr || filter_info->filename == nullptr ||
+        filter_info->filename[0] == '\0') {
+        return FALSE;
+    }
+    // stat follows the link, so a symlink to a folder stays selectable.
+    if (g_file_test(filter_info->filename, G_FILE_TEST_IS_DIR)) {
+        return TRUE;
+    }
+    return (g_file_test(filter_info->filename, G_FILE_TEST_IS_REGULAR) &&
+            is_supported_media_path(filter_info->filename))
+        ? TRUE
+        : FALSE;
+}
+
+std::vector<std::string> collect_file_chooser_paths(GtkFileChooser* chooser) {
+    std::vector<std::string> paths;
+    if (chooser == nullptr) {
+        return paths;
+    }
+    GSList* uris = gtk_file_chooser_get_uris(chooser);
+    for (GSList* node = uris; node != nullptr; node = node->next) {
+        const char* uri = static_cast<const char*>(node->data);
+        if (uri == nullptr || *uri == '\0') {
+            g_free(node->data);
+            continue;
+        }
+        GError* error = nullptr;
+        gchar* path = g_filename_from_uri(uri, nullptr, &error);
+        if (path != nullptr) {
+            paths.emplace_back(path);
+            g_free(path);
+        } else if (error != nullptr) {
+            g_error_free(error);
+        }
+        g_free(node->data);
+    }
+    g_slist_free(uris);
+    if (!paths.empty()) {
+        return paths;
+    }
+    GSList* filenames = gtk_file_chooser_get_filenames(chooser);
+    for (GSList* node = filenames; node != nullptr; node = node->next) {
+        char* filename = static_cast<char*>(node->data);
+        if (filename != nullptr && *filename != '\0') {
+            paths.emplace_back(filename);
+        }
+        g_free(filename);
+    }
+    g_slist_free(filenames);
+    return paths;
+}
+
 constexpr const char* kMprisNoTrackObjectPath = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
 std::int64_t samples_to_usec_safe(std::uint64_t samples, std::uint32_t sample_rate) {
@@ -4803,7 +4856,7 @@ void GtkPlayerWindow::build_ui(GtkApplication* app) {
     gtk_widget_set_tooltip_text(btn_pause_, "Pause");
     gtk_widget_set_tooltip_text(btn_stop_, "Stop");
     gtk_widget_set_tooltip_text(btn_next_, "Next track");
-    gtk_widget_set_tooltip_text(btn_open_, "Left-click: Open files\nRight-click: Open directory");
+    gtk_widget_set_tooltip_text(btn_open_, "Open files or folders");
     gtk_widget_set_tooltip_text(btn_repeat_, "Playback mode: Off\nNext: Repeat");
     GtkWidget* icon_buttons[] = {btn_open_, btn_repeat_};
     for (GtkWidget* button : icon_buttons) {
@@ -5334,13 +5387,13 @@ void GtkPlayerWindow::resume_playback() {
 
 guint GtkPlayerWindow::progress_deadline_delay_ms(
     const PlaybackTransportSnapshot& transport) const {
-    if (!transport.playing || transport.paused || playlist_.empty() ||
-        current_track_index_ >= playlist_.size() ||
-        !current_track_metadata_ready()) {
+    const PlaylistEntry* track_ptr = transport_playlist_entry();
+    if (!transport.playing || transport.paused || track_ptr == nullptr ||
+        track_ptr->metadata_state != MetadataState::Ready) {
         return 0;
     }
 
-    const PlaylistEntry& track = playlist_[current_track_index_];
+    const PlaylistEntry& track = *track_ptr;
     const std::uint32_t playback_rate = active_transport_sample_rate(
         true, transport.format, track);
     const std::uint64_t safe_rate = playback_rate == 0
@@ -5522,7 +5575,14 @@ void GtkPlayerWindow::handle_transport_finished_event() {
     // before Random/Repeat/Next handles the physical transport completion.
     update_gapless_chain_track_from_status(status);
     finish_handled_ = true;
-    if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
+    if (!playlist_transport_attached_ || playlist_.empty() ||
+        current_track_index_ >= playlist_.size()) {
+        if (!playlist_transport_attached_) {
+            halt_active_transport(true);
+            clear_detached_transport();
+            refresh_display();
+            notify_mpris_state_changed();
+        }
         return;
     }
 
@@ -5829,7 +5889,7 @@ gboolean GtkPlayerWindow::on_open_button_press(GtkWidget*, GdkEventButton* event
         return FALSE;
     }
 
-    self->open_directory_dialog();
+    self->open_file_dialog();
     return TRUE;
 }
 
@@ -7023,7 +7083,8 @@ gboolean GtkPlayerWindow::on_progress_draw(GtkWidget* widget, cairo_t* cr, gpoin
 gboolean GtkPlayerWindow::on_progress_button_press(GtkWidget* widget, GdkEventButton* event, gpointer user_data) {
     auto* self = static_cast<GtkPlayerWindow*>(user_data);
     if (event == nullptr || event->button != 1 || !self->current_track_metadata_ready() ||
-        self->playlist_.empty() || self->current_track_index_ >= self->playlist_.size()) {
+        !self->playlist_transport_attached_ || self->playlist_.empty() ||
+        self->current_track_index_ >= self->playlist_.size()) {
         return FALSE;
     }
     GtkAllocation alloc{};
@@ -7597,10 +7658,15 @@ void GtkPlayerWindow::clear_gapless_chain() {
 }
 
 void GtkPlayerWindow::update_gapless_chain_track_from_status(const PlaybackStatusSnapshot& status) {
-    if (!gapless_chain_active_ || gapless_chain_offsets_.empty() ||
+    if (!gapless_chain_active_ || gapless_chain_offsets_.empty()) {
+        return;
+    }
+    const bool detached_chain = detached_gapless_chain_active();
+    if (!detached_chain &&
         gapless_chain_playlist_indices_.size() != gapless_chain_offsets_.size()) {
         return;
     }
+
     std::size_t active_segment = gapless_chain_active_segment_;
     if (status.segment_position_valid) {
         if (status.segment_index < gapless_chain_decoder_segment_base_) {
@@ -7608,7 +7674,10 @@ void GtkPlayerWindow::update_gapless_chain_track_from_status(const PlaybackStatu
         }
         const std::size_t relative_segment =
             status.segment_index - gapless_chain_decoder_segment_base_;
-        if (relative_segment >= gapless_chain_playlist_indices_.size()) {
+        const std::size_t chain_size = detached_chain
+            ? detached_transport_chain_.size()
+            : gapless_chain_playlist_indices_.size();
+        if (relative_segment >= chain_size) {
             return;
         }
         active_segment = relative_segment;
@@ -7627,7 +7696,30 @@ void GtkPlayerWindow::update_gapless_chain_track_from_status(const PlaybackStatu
         }
     }
 
-    if (active_segment == gapless_chain_active_segment_) {
+    if (active_segment == gapless_chain_active_segment_ && !detached_chain) {
+        return;
+    }
+
+    if (detached_chain) {
+        if (active_segment == gapless_chain_active_segment_ &&
+            detached_transport_entry_.has_value() &&
+            active_segment < detached_transport_chain_.size() &&
+            detached_transport_entry_->audio_file_path ==
+                detached_transport_chain_[active_segment].audio_file_path &&
+            detached_transport_entry_->cue_track ==
+                detached_transport_chain_[active_segment].cue_track) {
+            return;
+        }
+        gapless_chain_active_segment_ = active_segment;
+        if (active_segment < detached_transport_chain_.size()) {
+            detached_transport_entry_ = detached_transport_chain_[active_segment];
+        }
+        if (active_segment < active_track_transport_states_.size()) {
+            active_range_limited_transport_ =
+                active_track_transport_states_[active_segment].range_limited;
+        }
+        mark_mpris_track_changed();
+        refresh_active_alsa_output_diagnostics();
         return;
     }
 
@@ -7677,11 +7769,16 @@ std::uint64_t GtkPlayerWindow::current_track_position_from_samples(
     std::uint64_t samples_per_channel,
     std::uint64_t track_length) const {
     std::uint64_t pos = samples_per_channel;
-    if (gapless_chain_active_ && gapless_chain_active_segment_ < gapless_chain_offsets_.size() &&
-        gapless_chain_active_segment_ < gapless_chain_playlist_indices_.size() &&
-        gapless_chain_playlist_indices_[gapless_chain_active_segment_] == current_track_index_) {
-        const std::uint64_t offset = gapless_chain_offsets_[gapless_chain_active_segment_];
-        pos = pos > offset ? pos - offset : 0;
+    if (gapless_chain_active_ && gapless_chain_active_segment_ < gapless_chain_offsets_.size()) {
+        const bool detached_ok = detached_gapless_chain_active() &&
+            gapless_chain_active_segment_ < detached_transport_chain_.size();
+        const bool attached_ok = playlist_transport_attached_ &&
+            gapless_chain_active_segment_ < gapless_chain_playlist_indices_.size() &&
+            gapless_chain_playlist_indices_[gapless_chain_active_segment_] == current_track_index_;
+        if (detached_ok || attached_ok) {
+            const std::uint64_t offset = gapless_chain_offsets_[gapless_chain_active_segment_];
+            pos = pos > offset ? pos - offset : 0;
+        }
     }
     if (track_length > 0 && pos > track_length) {
         pos = track_length;
@@ -7695,19 +7792,28 @@ std::uint64_t GtkPlayerWindow::current_track_position_from_status(
         status.segment_index >= gapless_chain_decoder_segment_base_) {
         const std::size_t relative_segment =
             status.segment_index - gapless_chain_decoder_segment_base_;
-        if (relative_segment == gapless_chain_active_segment_ &&
-            relative_segment < gapless_chain_playlist_indices_.size() &&
-            gapless_chain_playlist_indices_[relative_segment] == current_track_index_) {
-            return status.segment_samples_per_channel;
+        if (relative_segment == gapless_chain_active_segment_) {
+            const bool detached_ok = detached_gapless_chain_active() &&
+                relative_segment < detached_transport_chain_.size();
+            const bool attached_ok = playlist_transport_attached_ &&
+                relative_segment < gapless_chain_playlist_indices_.size() &&
+                gapless_chain_playlist_indices_[relative_segment] == current_track_index_;
+            if (detached_ok || attached_ok) {
+                return status.segment_samples_per_channel;
+            }
         }
     }
-    if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
-        return 0;
+    const PlaylistEntry* entry = transport_playlist_entry();
+    if (entry == nullptr) {
+        if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
+            return 0;
+        }
+        entry = &playlist_[current_track_index_];
     }
     const std::uint64_t track_length = active_track_length_samples(
         status.playing,
         status.total_samples_per_channel,
-        playlist_[current_track_index_]);
+        *entry);
     return current_track_position_from_samples(
         status.current_samples_per_channel,
         track_length);
@@ -7719,19 +7825,28 @@ std::uint64_t GtkPlayerWindow::current_track_position_from_transport(
         transport.segment_index >= gapless_chain_decoder_segment_base_) {
         const std::size_t relative_segment =
             transport.segment_index - gapless_chain_decoder_segment_base_;
-        if (relative_segment == gapless_chain_active_segment_ &&
-            relative_segment < gapless_chain_playlist_indices_.size() &&
-            gapless_chain_playlist_indices_[relative_segment] == current_track_index_) {
-            return transport.segment_samples_per_channel;
+        if (relative_segment == gapless_chain_active_segment_) {
+            const bool detached_ok = detached_gapless_chain_active() &&
+                relative_segment < detached_transport_chain_.size();
+            const bool attached_ok = playlist_transport_attached_ &&
+                relative_segment < gapless_chain_playlist_indices_.size() &&
+                gapless_chain_playlist_indices_[relative_segment] == current_track_index_;
+            if (detached_ok || attached_ok) {
+                return transport.segment_samples_per_channel;
+            }
         }
     }
-    if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
-        return 0;
+    const PlaylistEntry* entry = transport_playlist_entry();
+    if (entry == nullptr) {
+        if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
+            return 0;
+        }
+        entry = &playlist_[current_track_index_];
     }
     const std::uint64_t track_length = active_track_length_samples(
         transport.playing,
         transport.total_samples_per_channel,
-        playlist_[current_track_index_]);
+        *entry);
     return current_track_position_from_samples(
         transport.current_samples_per_channel,
         track_length);
@@ -9546,6 +9661,7 @@ void GtkPlayerWindow::set_pending_metadata_playback(std::size_t index,
     pending_metadata_playback_.test_start_silence_ms = test_start_silence_ms_;
     pending_metadata_playback_.waiting_path = playlist_[index].audio_file_path;
     current_track_index_ = index;
+    attach_playlist_transport();
     sync_playlist_selection_after_transport_change(index, preserve_explicit_selection);
     prioritize_metadata_probe(pending_metadata_playback_.waiting_path);
     refresh_display(true, true);
@@ -9671,6 +9787,9 @@ void GtkPlayerWindow::try_start_pending_metadata_play(const std::string& path) {
 }
 
 bool GtkPlayerWindow::current_track_metadata_ready() const {
+    if (const PlaylistEntry* entry = transport_playlist_entry()) {
+        return entry->metadata_state == MetadataState::Ready;
+    }
     if (playlist_.empty() || current_track_index_ >= playlist_.size()) {
         return false;
     }
@@ -9812,7 +9931,8 @@ void GtkPlayerWindow::finish_metadata_load_session() {
 
         remap_playlist_indices_after_failed_removal(index_remap);
 
-        if (engine_active && (current_track_removed || (was_gapless && !gapless_chain_active_))) {
+        if (playlist_transport_attached_ && engine_active &&
+            (current_track_removed || (was_gapless && !gapless_chain_active_))) {
             halt_active_transport(false);
             if (!playlist_.empty()) {
                 current_track_index_ = std::min(current_track_index_, playlist_.size() - 1);
@@ -9947,7 +10067,14 @@ std::vector<std::string> GtkPlayerWindow::load_resolved_source_paths(
         restore_sources_idle_id_ = 0;
     }
 
-    stop_playback();
+    const PlaybackTransportSnapshot transport_before = engine_.transport_snapshot();
+    const bool keep_current_transport = replace_playlist && transport_before.playing;
+    if (keep_current_transport) {
+        detach_playlist_transport(true);
+    } else {
+        stop_playback();
+        detach_playlist_transport(false);
+    }
     clear_pending_metadata_play();
     {
         std::lock_guard<std::mutex> lock(metadata_worker_mutex_);
@@ -10101,7 +10228,9 @@ void GtkPlayerWindow::finalize_loaded_playlist(bool rebuild_view,
         reset_playlist_selection_state();
     }
     track_switch_in_progress_ = false;
-    finish_handled_ = true;
+    if (!engine_.is_playing()) {
+        finish_handled_ = true;
+    }
     update_loading_controls();
     refresh_display();
     invalidate_mpris_cover_cache();
@@ -10434,7 +10563,7 @@ void GtkPlayerWindow::remap_playlist_indices_after_failed_removal(
         reset_playlist_selection_state();
     }
 
-    if (!gapless_chain_active_) {
+    if (!gapless_chain_active_ || !playlist_transport_attached_) {
         return;
     }
 
@@ -10459,6 +10588,7 @@ void GtkPlayerWindow::remap_playlist_indices_after_failed_removal(
 void GtkPlayerWindow::stop_playback() {
     const bool was_playing = engine_.is_playing();
     halt_active_transport(true);
+    clear_detached_transport();
     if (ui_closing_) {
         return;
     }
@@ -10468,6 +10598,72 @@ void GtkPlayerWindow::stop_playback() {
     if (was_playing) {
         notify_mpris_state_changed();
     }
+}
+
+void GtkPlayerWindow::attach_playlist_transport() {
+    playlist_transport_attached_ = !playlist_.empty() && current_track_index_ < playlist_.size();
+    clear_detached_transport();
+    set_playlist_playing_row_enabled(playlist_view_, playlist_transport_attached_);
+}
+
+void GtkPlayerWindow::clear_detached_transport() {
+    detached_transport_entry_.reset();
+    detached_transport_chain_.clear();
+}
+
+bool GtkPlayerWindow::detached_gapless_chain_active() const {
+    return !playlist_transport_attached_ &&
+           gapless_chain_active_ &&
+           !detached_transport_chain_.empty() &&
+           detached_transport_chain_.size() == gapless_chain_offsets_.size();
+}
+
+void GtkPlayerWindow::detach_playlist_transport(bool preserve_running_entry) {
+    if (preserve_running_entry && !playlist_transport_attached_) {
+        set_playlist_playing_row_enabled(playlist_view_, false);
+        return;
+    }
+    clear_detached_transport();
+    if (preserve_running_entry && playlist_transport_attached_) {
+        if (gapless_chain_active_ &&
+            !gapless_chain_playlist_indices_.empty() &&
+            gapless_chain_playlist_indices_.size() == gapless_chain_offsets_.size()) {
+            detached_transport_chain_.reserve(gapless_chain_playlist_indices_.size());
+            for (const std::size_t index : gapless_chain_playlist_indices_) {
+                if (index < playlist_.size()) {
+                    detached_transport_chain_.push_back(playlist_[index]);
+                } else {
+                    detached_transport_chain_.emplace_back();
+                }
+            }
+            if (gapless_chain_active_segment_ < detached_transport_chain_.size()) {
+                detached_transport_entry_ = detached_transport_chain_[gapless_chain_active_segment_];
+            }
+            gapless_chain_playlist_indices_.clear();
+        } else if (current_track_index_ < playlist_.size()) {
+            detached_transport_entry_ = playlist_[current_track_index_];
+            clear_gapless_chain();
+        } else {
+            clear_gapless_chain();
+        }
+    } else {
+        clear_gapless_chain();
+    }
+    playlist_transport_attached_ = false;
+    set_playlist_playing_row_enabled(playlist_view_, false);
+}
+
+const GtkPlayerWindow::PlaylistEntry* GtkPlayerWindow::transport_playlist_entry() const {
+    if (playlist_transport_attached_ && current_track_index_ < playlist_.size()) {
+        return &playlist_[current_track_index_];
+    }
+    if (detached_transport_entry_.has_value()) {
+        const PlaybackTransportSnapshot transport = engine_.transport_snapshot();
+        if (transport.playing) {
+            return &*detached_transport_entry_;
+        }
+    }
+    return nullptr;
 }
 
 void GtkPlayerWindow::play_track_index(std::size_t index,
@@ -10547,6 +10743,7 @@ void GtkPlayerWindow::play_track_index_at_offset(std::size_t index,
 
     const std::size_t previous_playing_index = current_track_index_;
     current_track_index_ = index;
+    attach_playlist_transport();
     const PlaylistScrollPolicy scroll_policy =
         (random_enabled_ && (start_reason == PlaybackStartReason::Automatic ||
                              start_reason == PlaybackStartReason::HistoryNavigation))
@@ -10918,124 +11115,38 @@ void GtkPlayerWindow::play_track_index_at_offset(std::size_t index,
 }
 
 void GtkPlayerWindow::open_file_dialog() {
-    GtkWidget* dialog = gtk_file_chooser_dialog_new("Open audio files",
+    GtkWidget* dialog = gtk_dialog_new_with_buttons("Open audio files",
                                                     GTK_WINDOW(window_),
-                                                    GTK_FILE_CHOOSER_ACTION_OPEN,
+                                                    GTK_DIALOG_MODAL,
                                                     "_Cancel", GTK_RESPONSE_CANCEL,
                                                     "_Open", GTK_RESPONSE_ACCEPT,
-                                                    NULL);
-    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(dialog), TRUE);
+                                                    nullptr);
+    GtkWidget* chooser = gtk_file_chooser_widget_new(GTK_FILE_CHOOSER_ACTION_OPEN);
+    GtkFileChooser* file_chooser = GTK_FILE_CHOOSER(chooser);
+    gtk_file_chooser_set_select_multiple(file_chooser, TRUE);
     if (!last_open_directory_.empty()) {
-        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog), last_open_directory_.c_str());
+        gtk_file_chooser_set_current_folder(file_chooser, last_open_directory_.c_str());
     }
 
     GtkFileFilter* filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "Audio, cue and playlist files");
-    gtk_file_filter_add_pattern(filter, "*.flac");
-    gtk_file_filter_add_pattern(filter, "*.FLAC");
-    gtk_file_filter_add_pattern(filter, "*.mp3");
-    gtk_file_filter_add_pattern(filter, "*.MP3");
-    gtk_file_filter_add_pattern(filter, "*.mp2");
-    gtk_file_filter_add_pattern(filter, "*.MP2");
-    gtk_file_filter_add_pattern(filter, "*.m4a");
-    gtk_file_filter_add_pattern(filter, "*.M4A");
-    gtk_file_filter_add_pattern(filter, "*.m4r");
-    gtk_file_filter_add_pattern(filter, "*.M4R");
-    gtk_file_filter_add_pattern(filter, "*.aac");
-    gtk_file_filter_add_pattern(filter, "*.AAC");
-    gtk_file_filter_add_pattern(filter, "*.ac3");
-    gtk_file_filter_add_pattern(filter, "*.AC3");
-    gtk_file_filter_add_pattern(filter, "*.dts");
-    gtk_file_filter_add_pattern(filter, "*.DTS");
-    gtk_file_filter_add_pattern(filter, "*.ogg");
-    gtk_file_filter_add_pattern(filter, "*.OGG");
-    gtk_file_filter_add_pattern(filter, "*.opus");
-    gtk_file_filter_add_pattern(filter, "*.spx");
-    gtk_file_filter_add_pattern(filter, "*.oga");
-    gtk_file_filter_add_pattern(filter, "*.au");
-    gtk_file_filter_add_pattern(filter, "*.snd");
-    gtk_file_filter_add_pattern(filter, "*.caf");
-    gtk_file_filter_add_pattern(filter, "*.voc");
-    gtk_file_filter_add_pattern(filter, "*.ra");
-    gtk_file_filter_add_pattern(filter, "*.w64");
-    gtk_file_filter_add_pattern(filter, "*.bwf");
-    gtk_file_filter_add_pattern(filter, "*.tak");
-    gtk_file_filter_add_pattern(filter, "*.tta");
-    gtk_file_filter_add_pattern(filter, "*.wma");
-    gtk_file_filter_add_pattern(filter, "*.asf");
-    gtk_file_filter_add_pattern(filter, "*.xwma");
-    gtk_file_filter_add_pattern(filter, "*.wmv");
-    gtk_file_filter_add_pattern(filter, "*.oma");
-    gtk_file_filter_add_pattern(filter, "*.aa3");
-    gtk_file_filter_add_pattern(filter, "*.at3");
-    gtk_file_filter_add_pattern(filter, "*.mpc");
-    gtk_file_filter_add_pattern(filter, "*.mp+");
-    gtk_file_filter_add_pattern(filter, "*.mpp");
-    gtk_file_filter_add_pattern(filter, "*.dsf");
-    gtk_file_filter_add_pattern(filter, "*.dff");
-    gtk_file_filter_add_pattern(filter, "*.OGA");
-    gtk_file_filter_add_pattern(filter, "*.AU");
-    gtk_file_filter_add_pattern(filter, "*.SND");
-    gtk_file_filter_add_pattern(filter, "*.CAF");
-    gtk_file_filter_add_pattern(filter, "*.VOC");
-    gtk_file_filter_add_pattern(filter, "*.RA");
-    gtk_file_filter_add_pattern(filter, "*.W64");
-    gtk_file_filter_add_pattern(filter, "*.SPX");
-    gtk_file_filter_add_pattern(filter, "*.BWF");
-    gtk_file_filter_add_pattern(filter, "*.TAK");
-    gtk_file_filter_add_pattern(filter, "*.TTA");
-    gtk_file_filter_add_pattern(filter, "*.WMA");
-    gtk_file_filter_add_pattern(filter, "*.ASF");
-    gtk_file_filter_add_pattern(filter, "*.XWMA");
-    gtk_file_filter_add_pattern(filter, "*.WMV");
-    gtk_file_filter_add_pattern(filter, "*.OMA");
-    gtk_file_filter_add_pattern(filter, "*.AA3");
-    gtk_file_filter_add_pattern(filter, "*.AT3");
-    gtk_file_filter_add_pattern(filter, "*.MPC");
-    gtk_file_filter_add_pattern(filter, "*.MP+");
-    gtk_file_filter_add_pattern(filter, "*.MPP");
-    gtk_file_filter_add_pattern(filter, "*.DSF");
-    gtk_file_filter_add_pattern(filter, "*.DFF");
-    gtk_file_filter_add_pattern(filter, "*.OPUS");
-    gtk_file_filter_add_pattern(filter, "*.wav");
-    gtk_file_filter_add_pattern(filter, "*.WAV");
-    gtk_file_filter_add_pattern(filter, "*.wave");
-    gtk_file_filter_add_pattern(filter, "*.WAVE");
-    gtk_file_filter_add_pattern(filter, "*.aiff");
-    gtk_file_filter_add_pattern(filter, "*.AIFF");
-    gtk_file_filter_add_pattern(filter, "*.aif");
-    gtk_file_filter_add_pattern(filter, "*.AIF");
-    gtk_file_filter_add_pattern(filter, "*.ape");
-    gtk_file_filter_add_pattern(filter, "*.APE");
-    gtk_file_filter_add_pattern(filter, "*.wv");
-    gtk_file_filter_add_pattern(filter, "*.WV");
-    gtk_file_filter_add_pattern(filter, "*.cue");
-    gtk_file_filter_add_pattern(filter, "*.CUE");
-    gtk_file_filter_add_pattern(filter, "*.m3u");
-    gtk_file_filter_add_pattern(filter, "*.M3U");
-    gtk_file_filter_add_pattern(filter, "*.m3u8");
-    gtk_file_filter_add_pattern(filter, "*.M3U8");
-    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    gtk_file_filter_set_name(filter, "Audio, cue, playlist files and folders");
+    gtk_file_filter_add_custom(filter,
+                               GTK_FILE_FILTER_FILENAME,
+                               open_dialog_file_filter,
+                               nullptr,
+                               nullptr);
+    gtk_file_chooser_add_filter(file_chooser, filter);
+
+    GtkWidget* content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_box_pack_start(GTK_BOX(content), chooser, TRUE, TRUE, 0);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 900, 600);
+    gtk_widget_show_all(dialog);
 
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        GSList* files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(dialog));
-        if (files != nullptr) {
-            std::vector<std::string> selected_paths;
-            for (GSList* node = files; node != nullptr; node = node->next) {
-                char* filename = static_cast<char*>(node->data);
-                if (filename != nullptr) {
-                    if (*filename != '\0') {
-                        selected_paths.emplace_back(filename);
-                    }
-                    g_free(filename);
-                }
-            }
-            g_slist_free(files);
-
-            if (!selected_paths.empty() &&
-                !load_source_paths(selected_paths, true, false, true).empty()) {
-                remember_open_directory_from_sources(selected_paths);
-            }
+        const std::vector<std::string> selected_paths = collect_file_chooser_paths(file_chooser);
+        if (!selected_paths.empty() &&
+            open_source_paths(selected_paths, true, false, true)) {
+            remember_open_directory_from_sources(selected_paths);
         }
     }
 
@@ -11043,31 +11154,7 @@ void GtkPlayerWindow::open_file_dialog() {
 }
 
 void GtkPlayerWindow::open_directory_dialog() {
-    GtkWidget* dialog = gtk_file_chooser_dialog_new("Open directory",
-                                                    GTK_WINDOW(window_),
-                                                    GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
-                                                    "_Cancel", GTK_RESPONSE_CANCEL,
-                                                    "_Open", GTK_RESPONSE_ACCEPT,
-                                                    NULL);
-    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
-    if (!last_open_directory_.empty()) {
-        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog),
-                                            last_open_directory_.c_str());
-    }
-
-    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        char* selected_directory =
-            gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        if (selected_directory != nullptr && *selected_directory != '\0') {
-            const std::vector<std::string> source_paths{selected_directory};
-            if (open_source_paths(source_paths, true, false, true)) {
-                remember_open_directory_from_sources(source_paths);
-            }
-        }
-        g_free(selected_directory);
-    }
-
-    gtk_widget_destroy(dialog);
+    open_file_dialog();
 }
 
 void GtkPlayerWindow::open_settings_dialog() {
@@ -13556,6 +13643,18 @@ void GtkPlayerWindow::refresh_display(const PlaybackStatusSnapshot& status,
     std::string source_text = "Device: " + displayed_device;
     std::string path_text = "Path: --";
 
+    const PlaylistEntry* display_track = nullptr;
+    if (!source_scan_active_ && !pending_metadata_playback_valid()) {
+        display_track = transport_playlist_entry();
+        if (display_track == nullptr &&
+            !metadata_loading_progress_visible(status.playing) &&
+            !playlist_.empty() &&
+            current_track_index_ < playlist_.size() &&
+            playlist_[current_track_index_].metadata_state == MetadataState::Ready) {
+            display_track = &playlist_[current_track_index_];
+        }
+    }
+
     if (source_scan_active_) {
         status_text = "Scanning folder...";
         path_text = "Path: discovering supported audio sources";
@@ -13566,7 +13665,7 @@ void GtkPlayerWindow::refresh_display(const PlaybackStatusSnapshot& status,
             const PlaylistEntry& pending = playlist_[pending_metadata_playback_.index];
             track_text = "Track " + std::to_string(pending.track_number) + ": " + display_title_for(pending);
         }
-    } else if (metadata_loading_progress_visible(status.playing)) {
+    } else if (metadata_loading_progress_visible(status.playing) && display_track == nullptr) {
         const std::size_t percent = metadata_total_files_ == 0
             ? 100
             : std::min<std::size_t>(100, (metadata_completed_files_ * 100) / metadata_total_files_);
@@ -13577,8 +13676,8 @@ void GtkPlayerWindow::refresh_display(const PlaybackStatusSnapshot& status,
             const PlaylistEntry& pending = playlist_[current_track_index_];
             track_text = "Track " + std::to_string(pending.track_number) + ": " + display_title_for(pending);
         }
-    } else if (!playlist_.empty() && current_track_index_ < playlist_.size() && current_track_metadata_ready()) {
-        const PlaylistEntry& track = playlist_[current_track_index_];
+    } else if (display_track != nullptr) {
+        const PlaylistEntry& track = *display_track;
         track_text = "Track " + std::to_string(track.track_number) + ": " + display_title_for(track);
 
         const std::uint32_t shown_rate = active_transport_sample_rate(
@@ -13654,14 +13753,12 @@ void GtkPlayerWindow::refresh_display(const PlaybackStatusSnapshot& status,
         update_clip_indicator(false, 0);
     }
 
-    const bool has_track = !source_scan_active_ &&
-                           !metadata_loading_progress_visible(status.playing) &&
-                           !pending_metadata_playback_valid() && current_track_metadata_ready();
+    const bool has_track = display_track != nullptr;
     const ActiveTrackTransportState* badge_active_state =
         status.playing ? active_track_transport_state() : nullptr;
     bool shown_redbook = status.playing && status.format.is_red_book();
     if (!status.playing && has_track) {
-        const PlaylistEntry& track = playlist_[current_track_index_];
+        const PlaylistEntry& track = *display_track;
         shown_redbook =
             output_precision_setting_for_entry(track) == "16" &&
             playback_sample_rate_for_entry(track) == 44100 &&
@@ -13669,15 +13766,15 @@ void GtkPlayerWindow::refresh_display(const PlaybackStatusSnapshot& status,
     }
     const bool shown_native = badge_active_state != nullptr
         ? badge_active_state->native_decode
-        : (has_track && playlist_[current_track_index_].native_decode);
-    set_widget_opacity_if_changed(badge_lossless_, (has_track && playlist_[current_track_index_].lossless_source) ? 1.0 : 0.0);
+        : (has_track && display_track->native_decode);
+    set_widget_opacity_if_changed(badge_lossless_, (has_track && display_track->lossless_source) ? 1.0 : 0.0);
     set_widget_opacity_if_changed(badge_redbook_, (has_track && shown_redbook) ? 1.0 : 0.0);
     set_widget_opacity_if_changed(badge_native_, (has_track && shown_native) ? 1.0 : 0.0);
     std::uint16_t badge_channels = 0;
     if (status.playing) {
         badge_channels = status.format.channels;
     } else if (has_track) {
-        badge_channels = playlist_[current_track_index_].decoded_format.channels;
+        badge_channels = display_track->decoded_format.channels;
     }
     const bool badge_tonal_dsp_active = (badge_channels == 0 || badge_channels <= 2) &&
         (bass_db_ != 0 || treble_db_ != 0 ||
@@ -13697,9 +13794,17 @@ void GtkPlayerWindow::refresh_progress_display(const PlaybackStatusSnapshot& sta
     std::uint64_t elapsed_seconds = 0;
     std::uint64_t total_seconds = 0;
     bool live_stream = false;
-    if (!metadata_loading_progress_visible(status.playing) && !playlist_.empty() &&
-        current_track_index_ < playlist_.size() && current_track_metadata_ready()) {
-        const PlaylistEntry& track = playlist_[current_track_index_];
+    const PlaylistEntry* progress_track = transport_playlist_entry();
+    if (progress_track == nullptr &&
+        !metadata_loading_progress_visible(status.playing) &&
+        !playlist_.empty() &&
+        current_track_index_ < playlist_.size() &&
+        playlist_[current_track_index_].metadata_state == MetadataState::Ready) {
+        progress_track = &playlist_[current_track_index_];
+    }
+    if (progress_track != nullptr &&
+        !metadata_loading_progress_visible(status.playing)) {
+        const PlaylistEntry& track = *progress_track;
         const std::uint64_t track_length = active_track_length_samples(
             status.playing, status.total_samples_per_channel, track);
         const std::uint64_t track_position = current_track_position_from_status(status);
@@ -13853,7 +13958,9 @@ void GtkPlayerWindow::remap_playlist_indices_after_reorder(
     if (index_remap.empty()) {
         current_track_index_ = 0;
         reset_playlist_selection_state();
-        clear_gapless_chain();
+        if (playlist_transport_attached_) {
+            clear_gapless_chain();
+        }
         return;
     }
 
@@ -13943,6 +14050,10 @@ void GtkPlayerWindow::remap_playlist_indices_after_reorder(
     }
     if (pending_seek_source_id_ != 0 || pending_seek_valid_) {
         pending_seek_index_ = remap(pending_seek_index_);
+    }
+
+    if (!playlist_transport_attached_) {
+        return;
     }
 
     if (preserve_full_chain_mapping) {
@@ -15645,7 +15756,7 @@ std::string GtkPlayerWindow::cached_cover_art_for(const std::string& audio_file_
 }
 
 std::size_t GtkPlayerWindow::mpris_playlist_index(bool /*transport_active*/) const {
-    if (playlist_.empty()) {
+    if (!playlist_transport_attached_ || playlist_.empty()) {
         return playlist_.size();
     }
     // Always publish the transport/current track. While stopped that is the
@@ -15819,7 +15930,8 @@ MprisPlayerState GtkPlayerWindow::build_mpris_state() const {
     state.track_epoch = mpris_track_epoch_;
     state.track_id = mpris_track_id_for_index(mpris_index);
 
-    state.can_pause = has_semantic_track;
+    const PlaylistEntry* track_ptr = has_semantic_track ? &playlist_[mpris_index] : transport_playlist_entry();
+    state.can_pause = has_semantic_track || (transport_active && track_ptr != nullptr);
     if (transport_active && transport.paused) {
         state.playback_status = "Paused";
     } else if (transport_active) {
@@ -15830,13 +15942,13 @@ MprisPlayerState GtkPlayerWindow::build_mpris_state() const {
         state.position_usec = 0;
     }
 
-    if (mpris_index >= playlist_.size()) {
+    if (track_ptr == nullptr) {
         state.has_track = false;
         state.track_id = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
         return state;
     }
 
-    const PlaylistEntry& track = playlist_[mpris_index];
+    const PlaylistEntry& track = *track_ptr;
     state.has_track = true;
     state.title = track.title.empty() ? display_title_for(track) : track.title;
     state.artist = track.performer;
@@ -15916,7 +16028,8 @@ bool GtkPlayerWindow::mpris_open_uri(const std::string& uri) {
 }
 
 std::int64_t GtkPlayerWindow::current_mpris_track_position_usec() const {
-    if (!current_track_metadata_ready()) {
+    const PlaylistEntry* track_ptr = transport_playlist_entry();
+    if (track_ptr == nullptr || track_ptr->metadata_state != MetadataState::Ready) {
         return -1;
     }
 
@@ -15925,7 +16038,7 @@ std::int64_t GtkPlayerWindow::current_mpris_track_position_usec() const {
         return -1;
     }
 
-    const PlaylistEntry& track = playlist_[current_track_index_];
+    const PlaylistEntry& track = *track_ptr;
     const std::uint32_t sample_rate = std::max<std::uint32_t>(
         1U, active_transport_sample_rate(
                 transport.playing, transport.format, track));
@@ -15935,11 +16048,12 @@ std::int64_t GtkPlayerWindow::current_mpris_track_position_usec() const {
 }
 
 std::int64_t GtkPlayerWindow::current_mpris_track_length_usec() const {
-    if (!current_track_metadata_ready()) {
+    const PlaylistEntry* track_ptr = transport_playlist_entry();
+    if (track_ptr == nullptr || track_ptr->metadata_state != MetadataState::Ready) {
         return -1;
     }
 
-    const PlaylistEntry& track = playlist_[current_track_index_];
+    const PlaylistEntry& track = *track_ptr;
     const PlaybackTransportSnapshot transport = engine_.transport_snapshot();
     const std::uint32_t sample_rate = std::max<std::uint32_t>(
         1U, active_transport_sample_rate(
@@ -15990,7 +16104,7 @@ std::int64_t GtkPlayerWindow::mpris_set_position(std::int64_t position_usec,
     if (cancel_restore) {
         cancel_pending_last_active_track_restore_for_user_action();
     }
-    if (!current_track_metadata_ready()) {
+    if (!playlist_transport_attached_ || !current_track_metadata_ready()) {
         return -1;
     }
 

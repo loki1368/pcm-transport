@@ -250,8 +250,7 @@ bool push_directory_frame(const std::string& directory,
                           std::strerror(errno) + ")");
         return false;
     }
-    // Allow a top-level directory symlink (user-selected folder link). Nested
-    // directory symlinks are still skipped by the collector before it calls us.
+    // A selected folder may itself be a symlink. Descend into the target.
     if (S_ISLNK(status.st_mode)) {
         if (stat(directory.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) {
             return false;
@@ -287,8 +286,8 @@ void collect_directory_candidates(const std::string& directory,
     }
 
     struct stat root_status {};
-    // Follow a top-level directory symlink so "Open directory" / file-manager
-    // opens of folder links work. Nested directory links remain skipped below.
+    // Follow a top-level directory symlink, including one that points at
+    // another filesystem. Nested directory links are followed the same way.
     if (stat(directory.c_str(), &root_status) != 0 || !S_ISDIR(root_status.st_mode)) {
         errors->push_back("Cannot scan directory: " + directory);
         return;
@@ -335,7 +334,18 @@ void collect_directory_candidates(const std::string& directory,
         }
         if (S_ISLNK(link_status.st_mode)) {
             struct stat target_status {};
-            if (stat(path.c_str(), &target_status) != 0 || S_ISDIR(target_status.st_mode)) {
+            if (stat(path.c_str(), &target_status) != 0) {
+                continue;
+            }
+            if (S_ISDIR(target_status.st_mode)) {
+                // Use the target device so an album link onto another mount
+                // is scanned, while the visited-inode set still stops cycles.
+                push_directory_frame(path,
+                                     target_status.st_dev,
+                                     cancel_requested,
+                                     visited_directories,
+                                     &stack,
+                                     errors);
                 continue;
             }
             if (!S_ISREG(target_status.st_mode)) {

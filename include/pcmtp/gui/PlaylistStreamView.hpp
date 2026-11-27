@@ -36,6 +36,7 @@ void install_playlist_stream_styling(GtkTreeView* view,
                                      const std::size_t* playing_index);
 
 void refresh_playlist_row_styles(GtkWidget* playlist_view);
+void set_playlist_playing_row_enabled(GtkWidget* playlist_view, bool enabled);
 
 bool playlist_row_is_playing(GtkTreeView* view, GtkTreeModel* model, GtkTreeIter* iter);
 

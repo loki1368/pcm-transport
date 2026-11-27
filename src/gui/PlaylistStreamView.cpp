@@ -11,25 +11,76 @@ namespace pcmtp {
 namespace {
 
 constexpr const char* kPlaylistPlayingIndexKey = "pcmtp-playing-index";
+constexpr const char* kPlaylistPlayingRowEnabledKey = "pcmtp-playing-row-enabled";
+constexpr const char* kPlaylistBoldLetterSpacingKey = "pcmtp-bold-letter-spacing";
 
-std::string escape_pango_markup_text(const std::string& text) {
-    std::string out;
-    out.reserve(text.size() + 8);
-    for (const char ch : text) {
-        switch (ch) {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;"; break;
-            case '>': out += "&gt;"; break;
-            case '"': out += "&quot;"; break;
-            case '\'': out += "&apos;"; break;
-            default: out.push_back(ch); break;
-        }
+int compute_playlist_bold_letter_spacing(GtkWidget* widget) {
+    if (widget == nullptr) {
+        return 0;
     }
-    return out;
+    PangoContext* context = gtk_widget_get_pango_context(widget);
+    if (context == nullptr) {
+        return 0;
+    }
+
+    // Mix Latin, Cyrillic, and digits so the average extra bold width
+    // matches typical playlist cells.
+    const char* sample = "AaBbMmWwIi 0123456789 АбвГдЖзИкЛмНпрСтУфХчШщ";
+    PangoLayout* layout = pango_layout_new(context);
+    pango_layout_set_text(layout, sample, -1);
+
+    PangoRectangle logical{};
+    pango_layout_get_extents(layout, nullptr, &logical);
+    const int normal_width = logical.width;
+
+    const PangoFontDescription* base = pango_context_get_font_description(context);
+    if (base == nullptr) {
+        g_object_unref(layout);
+        return 0;
+    }
+    PangoFontDescription* bold_desc = pango_font_description_copy(base);
+    pango_font_description_set_weight(bold_desc, PANGO_WEIGHT_BOLD);
+    pango_layout_set_font_description(layout, bold_desc);
+    pango_layout_get_extents(layout, nullptr, &logical);
+    const int bold_width = logical.width;
+    pango_font_description_free(bold_desc);
+    g_object_unref(layout);
+
+    const glong n_chars = g_utf8_strlen(sample, -1);
+    if (n_chars < 2 || bold_width <= normal_width) {
+        return 0;
+    }
+    return -((bold_width - normal_width) / static_cast<int>(n_chars - 1));
+}
+
+int playlist_bold_letter_spacing(GtkWidget* widget) {
+    if (widget == nullptr) {
+        return 0;
+    }
+    const auto* cached = static_cast<const int*>(
+        g_object_get_data(G_OBJECT(widget), kPlaylistBoldLetterSpacingKey));
+    if (cached != nullptr) {
+        return *cached;
+    }
+    int* spacing = g_new(int, 1);
+    *spacing = compute_playlist_bold_letter_spacing(widget);
+    g_object_set_data_full(G_OBJECT(widget),
+                           kPlaylistBoldLetterSpacingKey,
+                           spacing,
+                           g_free);
+    return *spacing;
+}
+
+void on_playlist_style_updated(GtkWidget* widget, gpointer) {
+    g_object_set_data(G_OBJECT(widget), kPlaylistBoldLetterSpacingKey, nullptr);
 }
 
 bool playlist_row_is_playing_impl(GtkTreeView* view, GtkTreeModel* model, GtkTreeIter* iter) {
     if (view == nullptr || model == nullptr || iter == nullptr) {
+        return false;
+    }
+    const auto* playing_enabled = g_object_get_data(G_OBJECT(view), kPlaylistPlayingRowEnabledKey);
+    if (playing_enabled == nullptr) {
         return false;
     }
     const auto* playing_index = static_cast<const std::size_t*>(
@@ -71,17 +122,26 @@ void on_playlist_row_cell_data(GtkTreeViewColumn* column,
     }
     const std::string cell_text = text != nullptr ? text : std::string();
 
-    if (broken) {
-        std::string span_attrs = std::string("foreground='") + broken_color + "'";
-        if (playing) {
-            span_attrs += " weight='bold'";
+    PangoAttrList* attrs = nullptr;
+    if (playing && view != nullptr) {
+        const int spacing = playlist_bold_letter_spacing(GTK_WIDGET(view));
+        if (spacing != 0) {
+            attrs = pango_attr_list_new();
+            pango_attr_list_insert(attrs, pango_attr_letter_spacing_new(spacing));
         }
-        const std::string markup =
-            "<span " + span_attrs + ">" + escape_pango_markup_text(cell_text) + "</span>";
+    }
+
+    if (broken) {
+        GdkRGBA broken_fg{};
+        gdk_rgba_parse(&broken_fg, broken_color);
         g_object_set(G_OBJECT(cell),
-                       "markup", markup.c_str(),
-                       "foreground-set", FALSE,
-                       "weight-set", FALSE,
+                       "markup", nullptr,
+                       "text", cell_text.c_str(),
+                       "foreground-rgba", &broken_fg,
+                       "foreground-set", TRUE,
+                       "weight", playing ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
+                       "weight-set", TRUE,
+                       "attributes", attrs,
                        "cell-background-set", selected ? TRUE : FALSE,
                        nullptr);
         if (selected) {
@@ -97,6 +157,7 @@ void on_playlist_row_cell_data(GtkTreeViewColumn* column,
                        "cell-background-set", TRUE,
                        "weight", playing ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
                        "weight-set", TRUE,
+                       "attributes", attrs,
                        nullptr);
     } else {
         g_object_set(G_OBJECT(cell),
@@ -106,7 +167,11 @@ void on_playlist_row_cell_data(GtkTreeViewColumn* column,
                        "cell-background-set", FALSE,
                        "weight", playing ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL,
                        "weight-set", TRUE,
+                       "attributes", attrs,
                        nullptr);
+    }
+    if (attrs != nullptr) {
+        pango_attr_list_unref(attrs);
     }
 
     g_free(text);
@@ -149,6 +214,16 @@ void refresh_playlist_row_styles(GtkWidget* playlist_view) {
     }
 }
 
+void set_playlist_playing_row_enabled(GtkWidget* playlist_view, bool enabled) {
+    if (playlist_view == nullptr) {
+        return;
+    }
+    g_object_set_data(G_OBJECT(playlist_view),
+                      kPlaylistPlayingRowEnabledKey,
+                      enabled ? GINT_TO_POINTER(1) : nullptr);
+    gtk_widget_queue_draw(playlist_view);
+}
+
 void install_playlist_stream_styling(GtkTreeView* view,
                                      GtkTreeViewColumn* col_track,
                                      GtkTreeViewColumn* col_artist,
@@ -177,6 +252,7 @@ void install_playlist_stream_styling(GtkTreeView* view,
         g_object_get_data(G_OBJECT(view), "pcmtp-stream-selection-styled") == nullptr) {
         GtkTreeSelection* playlist_selection = gtk_tree_view_get_selection(view);
         g_signal_connect(playlist_selection, "changed", G_CALLBACK(on_playlist_selection_changed), nullptr);
+        g_signal_connect(view, "style-updated", G_CALLBACK(on_playlist_style_updated), nullptr);
         g_object_set_data(G_OBJECT(view), "pcmtp-stream-selection-styled", GINT_TO_POINTER(1));
     }
 }
